@@ -1,0 +1,170 @@
+/*
+ * ESP32 Home Automation - 4 Channel Relay
+ * - ESP32 apna khud ka WiFi (Access Point) banata hai, router/internet ki zarurat nahi
+ * - Android app ya browser (http://192.168.4.1) se control
+ * - Manual switches (S1..S4) se bhi control, bina WiFi/mobile ke
+ * - Relay ki last state power cut ke baad bhi yaad rehti hai
+ *
+ * Board: "ESP32 Dev Module"  (Arduino IDE, esp32 by Espressif)
+ */
+
+#include <WiFi.h>
+#include <WebServer.h>
+#include <Preferences.h>
+
+// ---------------- WiFi settings ----------------
+const char* AP_SSID = "HomeAuto-ESP32";
+const char* AP_PASS = "12345678";          // minimum 8 characters
+
+// ---------------- Pins (aapke circuit ke hisaab se) ----------------
+const uint8_t RELAY_PINS[4]  = {23, 19, 18, 5};   // IN1..IN4
+const uint8_t SWITCH_PINS[4] = {13, 12, 14, 27};  // S1..S4 (doosra end GND)
+
+// Zyadatar 4-channel relay modules ACTIVE LOW hote hain (LOW = relay ON)
+const bool RELAY_ACTIVE_LOW = true;
+
+// true  = push button (har press par toggle)
+// false = toggle/rocker switch (har flip par toggle)
+const bool SWITCH_IS_PUSHBUTTON = false;
+
+const unsigned long DEBOUNCE_MS = 50;
+
+// ---------------- Globals ----------------
+WebServer server(80);
+Preferences prefs;
+
+bool relayState[4]   = {false, false, false, false};
+bool lastRaw[4];
+bool stableLevel[4];
+unsigned long lastChangeMs[4] = {0, 0, 0, 0};
+
+// ---------------- Relay helpers ----------------
+void writeRelayPin(int i) {
+  bool level = RELAY_ACTIVE_LOW ? !relayState[i] : relayState[i];
+  digitalWrite(RELAY_PINS[i], level ? HIGH : LOW);
+}
+
+void setRelay(int i, bool on) {
+  if (i < 0 || i > 3) return;
+  if (relayState[i] == on) return;
+  relayState[i] = on;
+  writeRelayPin(i);
+  char key[4];
+  snprintf(key, sizeof(key), "r%d", i);
+  prefs.putBool(key, on);
+}
+
+String statusJson() {
+  String s = "{\"relays\":[";
+  for (int i = 0; i < 4; i++) {
+    s += relayState[i] ? "1" : "0";
+    if (i < 3) s += ",";
+  }
+  s += "]}";
+  return s;
+}
+
+// ---------------- Web handlers ----------------
+const char INDEX_HTML[] PROGMEM = R"rawliteral(
+<!DOCTYPE html><html><head><meta name="viewport" content="width=device-width,initial-scale=1">
+<title>Home Automation</title>
+<style>
+body{font-family:sans-serif;background:#111;color:#eee;text-align:center;margin:0;padding:20px}
+button{width:90%;max-width:320px;margin:8px;padding:18px;font-size:20px;border:0;border-radius:12px;color:#fff}
+.on{background:#2e9e4f}.off{background:#555}
+</style></head><body>
+<h2>Home Automation</h2><div id="b"></div>
+<script>
+function load(){fetch('/status').then(r=>r.json()).then(d=>{
+ let h='';d.relays.forEach((v,i)=>{h+=`<button class="${v?'on':'off'}" onclick="t(${i+1})">Switch ${i+1} : ${v?'ON':'OFF'}</button><br>`});
+ document.getElementById('b').innerHTML=h;});}
+function t(c){fetch('/toggle?ch='+c).then(load);}
+load();setInterval(load,2000);
+</script></body></html>
+)rawliteral";
+
+void handleRoot()   { server.send_P(200, "text/html", INDEX_HTML); }
+void handleStatus() { server.send(200, "application/json", statusJson()); }
+
+void handleToggle() {
+  if (!server.hasArg("ch")) { server.send(400, "text/plain", "ch missing"); return; }
+  int ch = server.arg("ch").toInt();
+  if (ch < 1 || ch > 4) { server.send(400, "text/plain", "ch 1-4"); return; }
+  setRelay(ch - 1, !relayState[ch - 1]);
+  server.send(200, "application/json", statusJson());
+}
+
+void handleSet() {
+  if (!server.hasArg("ch") || !server.hasArg("state")) {
+    server.send(400, "text/plain", "ch/state missing");
+    return;
+  }
+  int ch = server.arg("ch").toInt();
+  int st = server.arg("state").toInt();
+  if (ch < 1 || ch > 4) { server.send(400, "text/plain", "ch 1-4"); return; }
+  setRelay(ch - 1, st == 1);
+  server.send(200, "application/json", statusJson());
+}
+
+void handleAll() {
+  if (!server.hasArg("state")) { server.send(400, "text/plain", "state missing"); return; }
+  bool on = server.arg("state").toInt() == 1;
+  for (int i = 0; i < 4; i++) setRelay(i, on);
+  server.send(200, "application/json", statusJson());
+}
+
+// ---------------- Manual switches ----------------
+void handleSwitches() {
+  unsigned long now = millis();
+  for (int i = 0; i < 4; i++) {
+    bool raw = digitalRead(SWITCH_PINS[i]);   // HIGH = open, LOW = pressed (pull-up)
+    if (raw != lastRaw[i]) {
+      lastRaw[i] = raw;
+      lastChangeMs[i] = now;
+    }
+    if ((now - lastChangeMs[i]) > DEBOUNCE_MS && raw != stableLevel[i]) {
+      stableLevel[i] = raw;
+      if (SWITCH_IS_PUSHBUTTON) {
+        if (raw == LOW) setRelay(i, !relayState[i]);   // sirf press par
+      } else {
+        setRelay(i, !relayState[i]);                   // har flip par
+      }
+    }
+  }
+}
+
+// ---------------- Setup / Loop ----------------
+void setup() {
+  Serial.begin(115200);
+
+  prefs.begin("relays", false);
+  for (int i = 0; i < 4; i++) {
+    char key[4];
+    snprintf(key, sizeof(key), "r%d", i);
+    relayState[i] = prefs.getBool(key, false);
+    // Pehle level set, phir OUTPUT -> boot par relay click/glitch nahi hota
+    digitalWrite(RELAY_PINS[i], (RELAY_ACTIVE_LOW ? !relayState[i] : relayState[i]) ? HIGH : LOW);
+    pinMode(RELAY_PINS[i], OUTPUT);
+    writeRelayPin(i);
+
+    pinMode(SWITCH_PINS[i], INPUT_PULLUP);
+    lastRaw[i] = stableLevel[i] = digitalRead(SWITCH_PINS[i]);
+  }
+
+  WiFi.mode(WIFI_AP);
+  WiFi.softAP(AP_SSID, AP_PASS);
+  Serial.print("AP started, IP: ");
+  Serial.println(WiFi.softAPIP());   // 192.168.4.1
+
+  server.on("/", handleRoot);
+  server.on("/status", handleStatus);
+  server.on("/toggle", handleToggle);
+  server.on("/set", handleSet);
+  server.on("/all", handleAll);
+  server.begin();
+}
+
+void loop() {
+  server.handleClient();
+  handleSwitches();
+}
